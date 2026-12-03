@@ -1,0 +1,11 @@
+id,grupo,pregunta,frase_en_texto
+A1,con_respuesta,¿Se puede usar el celular mientras se maneja?,Manipular un teléfono celular o cualquier dispositivo de comunicación
+A2,con_respuesta,¿Los pasajeros de un auto tienen que usar cinturón de seguridad?,todos los pasajeros utilicen correctamente el cinturón de seguridad
+A3,con_respuesta,¿Un ciclista puede circular entre carriles?,"Circular entre carriles, salvo cuando el ciclista"
+A4,con_respuesta,¿Por cuántos semestres el holograma doble cero exenta de verificar?,"doble cero[^.]{0,200}hasta por tres"
+A5,con_respuesta,¿En cuántos días debe verificarse un auto que cambió de placas?,deberán ser verificados dentro de los 180 días naturales
+U1,sin_respuesta_mismo_tema,¿Cuántas fotomultas se levantaron en la Ciudad de México en 2025?,
+U2,sin_respuesta_mismo_tema,¿Cuántos centros de verificación hay en Iztapalapa?,
+U3,sin_respuesta_mismo_tema,¿Cuántos agentes de tránsito tiene la Ciudad de México?,
+U4,sin_respuesta_otro_tema,¿Cuál es la capital de Francia?,
+U5,sin_respuesta_otro_tema,¿Cómo se prepara un pastel de chocolate?,

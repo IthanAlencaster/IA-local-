@@ -1,0 +1,265 @@
+---
+title: "Asistente RAG local: tránsito y verificación vehicular CDMX"
+subtitle: "Proyecto final — Herramientas Computacionales"
+date: "`r format(Sys.Date(), '%d/%m/%Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    number_sections: true
+    self_contained: true
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, comment = "")
+library(readr)
+library(dplyr)
+library(knitr)
+options(knitr.kable.NA = "—")
+```
+
+# Descripción
+
+Este proyecto es un asistente que responde **cualquier pregunta** sobre tres documentos oficiales de la Ciudad de México:
+
+| Prefijo | Documento |
+|---|---|
+| `RT` | Reglamento de Tránsito de la Ciudad de México (última reforma 10/10/2025) |
+| `V1` | Programa de Verificación Vehicular Obligatoria, 1er semestre 2026 (Gaceta Oficial, 02/01/2026) |
+| `V2` | Programa de Verificación Vehicular Obligatoria, 2º semestre 2026 (Gaceta Oficial, 01/07/2026) |
+
+Si el dato está en los documentos, responde y **cita el fragmento** (por ejemplo `[RT-p021-a]`). Si no está, responde exactamente: *"No cuento con la información necesaria en los documentos para responder; necesito información adicional."*
+
+Usa la técnica RAG (*Retrieval-Augmented Generation*), todo de forma local con [Ollama](https://ollama.com):
+
+1. **Recuperación:** cada fragmento y cada pregunta se convierten en un vector (*embedding*) con `bge-m3`, y se eligen los **K = 4** fragmentos más parecidos (similitud coseno).
+2. **Umbral:** si ni el fragmento más parecido llega a la similitud mínima, el asistente responde que no tiene la información **sin consultar al modelo**.
+3. **Generación:** `llama3.2:3b` responde solo con esos fragmentos, en el idioma de la pregunta, y cita sus IDs.
+
+# Entorno e instrucciones de ejecución
+
+Los datos se leen de `entorno.txt`, que genera `correr_todo.R`.
+
+```{r entorno}
+ent <- readLines("entorno.txt")
+linea <- function(patron) sub("^\\s+", "", grep(patron, ent, value = TRUE)[1])
+ini <- grep("^ollama list:", ent) + 2
+fin <- grep("^Digests completos", ent) - 2
+modelos <- read.table(text = ent[ini:fin], header = FALSE, fill = TRUE)[, 1:2]
+names(modelos) <- c("Modelo", "ID (ollama list)")
+
+kable(data.frame(
+  Componente = c("Sistema", "R", "Ollama", "Modelos usados", "Parámetros", "Fragmentos"),
+  Valor = c(linea("^Running under"), linea("^R version"), linea("^Ollama versión"),
+            paste(linea("MODELO_CHAT"), "|", linea("MODELO_EMB")),
+            paste(linea("^  K ="), "|", linea("^  UMBRAL"), "|", linea("TAM ="), "|", linea("OPCIONES")),
+            linea("Fragmentos ="))), caption = "Entorno de la última reproducción")
+kable(modelos, caption = "Modelos instalados en Ollama (ollama list)")
+```
+
+**Para reproducir** (con Ollama abierto y los 3 PDFs en `documentos/`):
+
+```bash
+ollama pull llama3.2:3b
+ollama pull bge-m3
+```
+
+```r
+install.packages(c("httr2", "jsonlite", "readr", "dplyr", "digest", "pdftools", "tidyr", "shiny", "rmarkdown", "knitr"))
+```
+
+```bash
+Rscript correr_todo.R
+```
+
+`correr_todo.R` borra la caché y recalcula todo: extracción, fragmentos, embeddings, umbral, evaluación y prueba controlada. Al final compara contra los archivos guardados. En la última corrida desde una carpeta copiada el resultado fue **"REPRODUCCIÓN EXACTA"**.
+
+> Este documento **no** vuelve a correr `evaluar()`, para que se genere rápido. Lee los resultados de `resultados_FINAL.csv` (generado con `correr_todo.R` y revisado a mano). La sección de demostración sí llama al asistente en vivo, así que Ollama debe estar abierto al generar el documento.
+
+# Corpus
+
+```{r cargar}
+source("asistente.R")
+col <- cargar_coleccion(mostrar = FALSE)
+fr <- col$fragmentos
+```
+
+**Cómo se construyó** (`asistente.R`):
+
+- **Limpieza de ruido:** se quitan los encabezados repetidos de la Gaceta (líneas presentes en el 30% o más de las páginas), las notas al pie del tipo *"Reforma publicada en la GOCDMX el…"*, las llamadas de nota pegadas al texto (*"vigente.316"*), los números sueltos y la contraportada de la Gaceta (directorio y precios de inserciones, que podrían confundir preguntas sobre costos).
+- **Estructura:** cada línea se etiqueta con su artículo y fracción (Reglamento) o su numeral (Programas).
+- **Fragmentos:** de 200 a 300 palabras con 50 de traslape. Si un corte cae dentro de una tabla, el fragmento se extiende para incluirla completa, así que **el calendario de verificación (Tabla 1) nunca queda partido**.
+- **IDs:** prefijo del documento y página impresa donde empieza el fragmento, por ejemplo `RT-p021-a`.
+- **Nombre del documento antes del embedding:** antes de calcular cada embedding se antepone el nombre del documento, porque los dos Programas son casi idénticos y la búsqueda debe distinguir el semestre.
+
+```{r corpus-resumen}
+fr |>
+  mutate(prefijo = sub("-.*", "", id), palabras = lengths(strsplit(texto, " "))) |>
+  group_by(Prefijo = prefijo, Documento = documento) |>
+  summarise(Fragmentos = n(), `Páginas` = paste(min(pag_ini), "a", max(pag_fin)),
+            `Con tabla completa` = sum(con_tabla), `Palabras (mediana)` = median(palabras), .groups = "drop") |>
+  kable(caption = "Fragmentos por documento")
+
+fr |>
+  filter(id %in% c("RT-p021-a", "RT-p085-a", "V1-p011-b", "V2-p018-c")) |>
+  mutate(texto = paste0(substr(texto, 1, 110), "…")) |>
+  select(id, fuente, texto) |>
+  kable(caption = "Ejemplos de corpus_cdmx.csv (texto recortado)")
+```
+
+**Limitación:** 33 páginas del Reglamento (entre las pp. 123 y 181) son imágenes del catálogo de señales de tránsito, sin texto extraíble. Sin OCR, ese contenido no se puede consultar.
+
+# Elección del modelo de embeddings: nomic-embed-text vs bge-m3
+
+Como los documentos están en español, se compararon los dos modelos (`comparar_embeddings.R`) en 10 preguntas con respuesta (5 de evaluación y 5 de práctica). Se midió en qué lugar del ranking queda el fragmento que contiene la respuesta.
+
+```{r embeddings}
+read_csv("comparacion_embeddings.csv", show_col_types = FALSE) |>
+  transmute(Modelo = modelo, `Correcto entre los 4 primeros (de 10)` = en_top4_de_10,
+            `Lugar promedio` = rango_medio, `Lugares P1-P5` = rangos_P1_P5, `Lugares A1-A5` = rangos_A1_A5,
+            `P4: 2º semestre antes que el 1º` = P4_V2_antes_que_V1) |>
+  kable(caption = "Recuperación por modelo (fuente: comparacion_embeddings.csv)")
+```
+
+Se eligió **bge-m3**: encontró el fragmento correcto entre los 4 primeros en las 10 preguntas. Con nomic, la pregunta del celular quedó en el lugar 365.
+
+# Calibración del umbral de similitud
+
+Se usaron **10 preguntas de práctica** (`preguntas_practica.csv`), distintas de las de evaluación: 5 con respuesta en los documentos y 5 sin respuesta (3 del mismo tema y 2 de otro tema).
+
+```{r umbral}
+cal <- read_csv("calibracion_umbral.csv", show_col_types = FALSE)
+cal |> arrange(desc(mejor_similitud)) |>
+  transmute(id, grupo, pregunta, `Mejor similitud` = round(mejor_similitud, 3), `Pasa el umbral` = pasa_umbral) |>
+  kable(caption = sprintf("Preguntas de práctica (umbral = %.2f)", UMBRAL))
+
+con <- cal$mejor_similitud[cal$grupo == "con_respuesta"]
+barrido <- bind_rows(lapply(c(0.35, 0.40, 0.45, 0.50, 0.54, 0.55, 0.60), function(t) tibble(
+  Umbral = t, `Con respuesta que pasan (de 5)` = sum(con >= t),
+  `Mismo tema bloqueadas (de 3)` = sum(cal$mejor_similitud[cal$grupo == "sin_respuesta_mismo_tema"] < t),
+  `Otro tema bloqueadas (de 2)` = sum(cal$mejor_similitud[cal$grupo == "sin_respuesta_otro_tema"] < t))))
+kable(barrido, caption = "Qué pasaría con cada umbral")
+```
+
+**Cómo se eligió:**
+
+- Las preguntas **de otro tema** tienen similitud de alrededor de 0.33, y las que **sí tienen respuesta**, de 0.58 o más. Ese hueco es lo que el umbral puede aprovechar.
+- Las preguntas **del mismo tema sin respuesta** se parecen tanto como las que sí la tienen ("¿cuántos agentes de tránsito tiene la CDMX?" llega a 0.636). Ningún umbral las separa sin bloquear preguntas válidas. **Esas las decide el modelo**, que se abstiene.
+- **Regla:** umbral = punto medio entre la pregunta de otro tema más parecida (`r round(max(cal$mejor_similitud[cal$grupo == "sin_respuesta_otro_tema"]), 3)`) y la pregunta con respuesta menos parecida (`r round(min(con), 3)`), es decir **`r UMBRAL`**.
+- **Un primer intento de 0.54** ("la más baja con respuesta menos 0.03") se descartó: bloqueó una pregunta válida redactada de otra forma. Reformular la misma pregunta cambió su similitud de 0.636 a 0.518.
+
+# Las 8 pruebas
+
+`ids_esperados` se definió buscando en el texto la frase del documento que contiene cada respuesta (columna `ubicacion_documento`), **nunca** según lo que recupera el sistema.
+
+**Regla de calificación** (`calificar.R` y revisión manual): una respuesta es *correcta y respaldada* si contiene el dato clave **y** cita un fragmento que lo contiene. En N1-N3 es correcta si el asistente responde la frase de "sin información".
+
+```{r pruebas}
+final <- read_csv("resultados_FINAL.csv", show_col_types = FALSE)
+final |>
+  select(id, tipo, pregunta, ids_esperados, ids_recuperados, citas, correcta_y_respaldada, diagnostico) |>
+  kable(caption = "Resultados finales — fuente: resultados_FINAL.csv")
+final |>
+  select(id, respuesta_esperada, respuesta_real, revision_manual) |>
+  kable(caption = "Respuestas del asistente y revisión manual")
+```
+
+# Conteos
+
+```{r conteos}
+conteo <- function(x, nombre, ajuste) {
+  p <- x[!is.na(x$ids_esperados), ]; n <- x[is.na(x$ids_esperados), ]
+  tibble(Versión = nombre, Ajuste = ajuste,
+         `Evidencia recuperada (de 5)` = sum(p$evidencia_recuperada),
+         `Correctas y respaldadas (de 5)` = sum(p$correcta_y_respaldada),
+         `Abstenciones correctas (de 3)` = sum(n$abstuvo),
+         P2 = ifelse(p$correcta_y_respaldada[p$id == "P2"], "✅", "❌"),
+         P3 = ifelse(p$correcta_y_respaldada[p$id == "P3"], "✅", "❌"))
+}
+v6 <- read_csv("resultados_v6_casos.csv", show_col_types = FALSE)
+bind_rows(
+  conteo(final, "Final", "bge-m3, K = 4, umbral 0.45"),
+  conteo(v6, "v6 (probada, no adoptada)", "Final + instrucción de aplicar la regla a casos concretos")) |>
+  kable(caption = "Conteos (fuente: resultados_FINAL.csv y resultados_v6_casos.csv)")
+```
+
+# Prueba controlada con P1
+
+Se hace la misma pregunta dos veces: una normal y otra **excluyendo todos los fragmentos que dicen que en vías primarias el máximo es 50 km/h**. Para encontrarlos se buscó en todo el corpus "primari…" junto a "50" o "cincuenta", y **solo RT-p021-a** lo dice.
+
+```{r controlada}
+leer_controlada <- function(archivo) {
+  x <- readLines(archivo)
+  ids <- sub("^\\[([^]]+)\\].*", "\\1", grep("^\\[[A-Z0-9]+-p[0-9]+-[a-z]+\\]", x, value = TRUE))
+  i <- which(x == "RESPUESTA:"); j <- grep("^CITAS:", x)
+  list(ids = paste(ids, collapse = ", "), respuesta = trimws(paste(x[(i + 1):(j - 1)], collapse = " ")),
+       citas = trimws(sub("^CITAS:", "", x[j])))
+}
+con_ev <- leer_controlada("controlada_P1_CON_evidencia.txt")
+sin_ev <- leer_controlada("controlada_P1_SIN_evidencia.txt")
+kable(data.frame(
+  Versión = c("CON evidencia", "SIN evidencia (sin RT-p021-a)"),
+  `Fragmentos enviados` = c(con_ev$ids, sin_ev$ids),
+  Respuesta = c(con_ev$respuesta, sin_ev$respuesta),
+  Citas = c(con_ev$citas, ifelse(nzchar(sin_ev$citas), sin_ev$citas, "(ninguna)")), check.names = FALSE),
+  caption = "Prueba controlada — fuente: controlada_P1_*.txt")
+```
+
+Sin RT-p021-a, el modelo siguió recibiendo el Art. 9 con los otros límites (80, 40 y 30 km/h) y **no inventó** el de vías primarias: se abstuvo.
+
+# Reflexión técnica
+
+**Qué funcionó**
+
+- **bge-m3 en español:** recupera el fragmento correcto entre los 4 primeros en 10 de 10 preguntas, contra 4 de 10 con nomic-embed-text.
+- **Nombre del documento en el embedding y tablas completas:** en P4 el sistema distingue el semestre. Responde julio y agosto citando la Tabla 1 del 2º semestre, no la del 1º (enero y febrero).
+- **Limpieza:** quitar la contraportada de la Gaceta evitó que preguntas sobre costos encontraran los precios de inserción del periódico oficial.
+- **Abstención:** N1 (calendario 2027), N2 (costo de la licencia) y N3 (fórmula de la velocidad) respondieron la frase exacta de "sin información".
+
+**P3 y el ajuste probado**
+
+- **El fallo:** en P3 (un chofer de transporte público con 0.3 mg/l) el Art. 50 quedó **en primer lugar**, pero el modelo se abstuvo. Es un fallo de **generación**: el modelo de 3B no aplicó la regla general ("no deben presentar ninguna cantidad de alcohol") al caso concreto.
+- **El ajuste:** se probó agregar a las instrucciones *"si la pregunta plantea un caso concreto o hipotético, aplica la regla del pasaje"* (`probar_ajuste_casos.R`).
+- **El resultado:** P3 siguió absteniéndose y **P2 empeoró**: pasó de correcta a abstención. Los fragmentos recuperados fueron idénticos, así que el cambio vino solo de la instrucción. Por eso **no se adoptó**.
+- **La lección:** con un modelo pequeño, añadir reglas al prompt puede hacerlo más conservador en vez de más capaz.
+
+**Límites**
+
+- El umbral, con solo 10 preguntas de práctica, es una estimación gruesa y vale solo para bge-m3.
+- 33 páginas del Reglamento son imágenes sin texto.
+- No se pudo probar un modelo más grande: el equipo tiene 8 GB de RAM.
+
+**Evaluación y reproducibilidad**
+
+- Los IDs esperados se fijaron desde el texto, y el umbral con preguntas distintas a las de evaluación.
+- Todas las respuestas se revisaron a mano.
+- `temperature = 0` y `seed = 42` hacen las respuestas deterministas, y `correr_todo.R` reprodujo exactamente los resultados desde una carpeta copiada.
+
+# Demostración en vivo
+
+Estas llamadas se ejecutan **al generar este documento**.
+
+## P1: pregunta con respuesta
+
+```{r demo-p1}
+preg <- read_csv("preguntas.csv", show_col_types = FALSE)
+r1 <- responder(col, preg$pregunta[preg$id == "P1"])
+```
+
+## N1: pregunta del mismo tema sin respuesta (la decide el modelo)
+
+```{r demo-n1}
+r2 <- responder(col, preg$pregunta[preg$id == "N1"])
+```
+
+## Pregunta fuera de tema (la filtra el umbral)
+
+```{r demo-fuera}
+r3 <- responder(col, "¿Quién pintó la Mona Lisa?")
+```
+
+## Verificar el fragmento citado en P1
+
+```{r demo-fragmento}
+ver_fragmento(col, "RT-p021-a")
+```
